@@ -1,0 +1,221 @@
+// ================================================
+// PRISMA SCHEMA — Expense Approval Workflow
+// ================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ────────────────────────────────────────────────
+// User — employees who submit or approve expenses
+// ────────────────────────────────────────────────
+model User {
+  id        Int      @id @default(autoincrement())
+  name      String
+  email     String   @unique
+  role      Role     @default(EMPLOYEE)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  expenses            Expense[]
+  approvals           Approval[]
+  executionsTriggered Execution[] @relation("ExecutionTriggeredBy")
+
+  @@map("users")
+}
+
+// ────────────────────────────────────────────────
+// Expense — an individual expense submission
+// ────────────────────────────────────────────────
+model Expense {
+  id          Int           @id @default(autoincrement())
+  title       String
+  description String?
+  amount      Float
+  category    String
+  status      ExpenseStatus @default(PENDING)
+  receiptUrl  String?
+  submittedAt DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  userId      Int
+  user        User          @relation(fields: [userId], references: [id])
+
+  approvals   Approval[]
+
+  @@map("expenses")
+}
+
+// ────────────────────────────────────────────────
+// Approval — tracks each approval/rejection step
+// ────────────────────────────────────────────────
+model Approval {
+  id         Int            @id @default(autoincrement())
+  decision   ApprovalAction
+  comment    String?
+  decidedAt  DateTime       @default(now())
+
+  expenseId  Int
+  expense    Expense        @relation(fields: [expenseId], references: [id])
+
+  approverId Int
+  approver   User           @relation(fields: [approverId], references: [id])
+
+  @@map("approvals")
+}
+
+// ────────────────────────────────────────────────
+// Enums
+// ────────────────────────────────────────────────
+enum Role {
+  EMPLOYEE
+  MANAGER
+  FINANCE
+  ADMIN
+  CEO
+}
+
+enum ExpenseStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  UNDER_REVIEW
+}
+
+enum ApprovalAction {
+  APPROVED
+  REJECTED
+  ESCALATED
+}
+
+// ================================================
+// PHASE 2 — WORKFLOW ENGINE CORE
+// ================================================
+
+// ================================================
+// PHASE 3 — STRUCTURAL FIX SCHEMA
+// ================================================
+
+model Workflow {
+  id            Int         @id @default(autoincrement())
+  name          String
+  version       Int         @default(1)
+  is_active     Boolean     @default(true)
+  input_schema  Json?
+  start_step_id Int?
+  
+  created_at    DateTime    @default(now())
+  updated_at    DateTime    @updatedAt
+
+  steps         Step[]      @relation("WorkflowSteps")
+  executions    Execution[]
+  start_step    Step?       @relation("WorkflowStartStep", fields: [start_step_id], references: [id])
+
+  @@map("workflows")
+}
+
+model Step {
+  id               Int         @id @default(autoincrement())
+  workflow_id      Int
+  name             String
+  step_type        String      // task, approval, notification, system_check
+  order            Int
+  is_manual        Boolean     @default(false)
+  assignee_role    Role        @default(EMPLOYEE)
+  assignee_user_id Int?        // Unique User ID per step (Spec #5)
+  message_template String?     // Admin-defined template (Spec #4)
+  metadata         Json?       // Extra config
+  
+  created_at       DateTime    @default(now())
+  updated_at       DateTime    @updatedAt
+
+  workflow         Workflow    @relation("WorkflowSteps", fields: [workflow_id], references: [id], onDelete: Cascade)
+  startFor         Workflow[]  @relation("WorkflowStartStep")
+  rules            Rule[]      @relation("StepRules")
+  rulesDirectingHere Rule[]    @relation("RuleNextStep")
+  executions       Execution[] @relation("ExecutionCurrentStep")
+  logs             Log[]
+  step_messages    StepMessage[]
+
+  @@map("steps")
+}
+
+model Rule {
+  id            Int         @id @default(autoincrement())
+  step_id       Int
+  condition     String?     // Rule Engine condition string (Spec #2/4)
+  next_step_id  Int?
+  priority      Int         @default(0)
+  
+  created_at    DateTime    @default(now())
+  updated_at    DateTime    @updatedAt
+
+  step          Step        @relation("StepRules", fields: [step_id], references: [id], onDelete: Cascade)
+  next_step     Step?       @relation("RuleNextStep", fields: [next_step_id], references: [id])
+
+  @@map("rules")
+}
+
+model Execution {
+  id               Int        @id @default(autoincrement())
+  workflow_id      Int
+  workflow_version Int
+  status           String     @default("in_progress") // in_progress, awaiting_approval, completed, failed
+  data             Json?
+  current_step_id  Int?
+  triggered_by     Int?
+  
+  created_at       DateTime   @default(now())
+  updated_at       DateTime   @updatedAt
+
+  workflow         Workflow   @relation(fields: [workflow_id], references: [id], onDelete: Cascade)
+  current_step     Step?      @relation("ExecutionCurrentStep", fields: [current_step_id], references: [id])
+  triggered_user   User?      @relation("ExecutionTriggeredBy", fields: [triggered_by], references: [id])
+  logs             Log[]
+  step_messages    StepMessage[]
+
+  @@map("executions")
+}
+
+model StepMessage {
+  id           Int        @id @default(autoincrement())
+  execution_id Int
+  step_id      Int
+  role         Role?
+  user_id      Int?
+  content      String     // Auto-filled from template (Spec #6)
+  is_read      Boolean    @default(false)
+  created_at   DateTime   @default(now())
+
+  execution    Execution  @relation(fields: [execution_id], references: [id], onDelete: Cascade)
+  step         Step       @relation(fields: [step_id], references: [id], onDelete: Cascade)
+
+  @@map("step_messages")
+}
+
+model Log {
+  id                Int         @id @default(autoincrement())
+  execution_id      Int
+  step_id           Int?
+  status            String
+  timestamp         DateTime    @default(now())
+  
+  // Spec #5: Audit Log Fields
+  approver_id       Int?
+  approver_name     String?
+  approver_role     String?
+  decision          String?     // approved, rejected, forwarded
+  decision_reason   String?     // matched rule condition
+  forwarded_to_step String?
+  duration_ms       Int?        // Spec # Audit Track
+  
+  execution         Execution   @relation(fields: [execution_id], references: [id], onDelete: Cascade)
+  step              Step?       @relation(fields: [step_id], references: [id])
+
+  @@map("logs")
+}
